@@ -9,13 +9,21 @@ from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
-from . import service
+from . import purchasing, service
 from .db import connect, init_db, write_lock
 from .errors import InvalidBatch, NotFound, SheetError
 from .models import (
     BatchRequest,
     CreateSheetRequest,
     ReadCellsRequest,
+)
+from .purchasing_models import (
+    CancelPlanRequest,
+    ConfirmOrdersRequest,
+    CreateAccountRequest,
+    CreatePlanRequest,
+    ReassignRequest,
+    RefreshPlanRequest,
 )
 
 
@@ -133,6 +141,94 @@ def read_cells_post(sheet_id: int, req: ReadCellsRequest):
         )
     finally:
         conn.close()
+
+
+# --------------------------------------------------------------------------
+# purchasing: writes are serialised with the same write lock as sheet batches
+# --------------------------------------------------------------------------
+def _mutate(fn, *args):
+    conn = connect()
+    try:
+        with write_lock():
+            return fn(conn, *args)
+    finally:
+        conn.close()
+
+
+def _read(fn, *args):
+    # A read transaction gives every response one consistent snapshot even
+    # when plan writes commit concurrently.
+    conn = connect()
+    try:
+        conn.execute("BEGIN")
+        try:
+            return fn(conn, *args)
+        finally:
+            conn.rollback()
+    finally:
+        conn.close()
+
+
+@app.post("/budget-accounts", status_code=201)
+def create_budget_account(req: CreateAccountRequest):
+    return _mutate(purchasing.create_account, req)
+
+
+@app.get("/budget-accounts")
+def list_budget_accounts():
+    return _read(purchasing.list_accounts)
+
+
+@app.get("/budget-accounts/{account_id}")
+def get_budget_account(account_id: int):
+    return _read(purchasing.get_account, account_id)
+
+
+@app.post("/purchase-plans", status_code=201)
+def create_purchase_plan(req: CreatePlanRequest):
+    return _mutate(purchasing.create_plan, req)
+
+
+@app.get("/purchase-plans")
+def list_purchase_plans(sheet_id: int | None = None,
+                        status: str | None = None):
+    return _read(purchasing.list_plans, sheet_id, status)
+
+
+@app.get("/purchase-plans/{plan_id}")
+def get_purchase_plan(plan_id: int):
+    return _read(purchasing.get_plan, plan_id)
+
+
+@app.get("/purchase-plans/{plan_id}/orders")
+def get_plan_orders(plan_id: int):
+    return _read(purchasing.plan_orders, plan_id)
+
+
+@app.get("/purchase-plans/{plan_id}/audit")
+def get_plan_audit(plan_id: int, after_id: int = 0, limit: int = 500):
+    return _read(purchasing.plan_audit, plan_id, after_id, limit)
+
+
+@app.post("/purchase-plans/{plan_id}/orders")
+def confirm_purchase_orders(plan_id: int, req: ConfirmOrdersRequest):
+    return _mutate(purchasing.confirm_orders, plan_id, req)
+
+
+@app.post("/purchase-plans/{plan_id}/refresh")
+def refresh_purchase_plan(plan_id: int, req: RefreshPlanRequest):
+    return _mutate(purchasing.refresh_plan, plan_id, req)
+
+
+@app.post("/purchase-plans/{plan_id}/reassign")
+def reassign_purchase_lines(plan_id: int, req: ReassignRequest):
+    return _mutate(purchasing.reassign_lines, plan_id, req)
+
+
+@app.post("/purchase-plans/{plan_id}/cancel")
+def cancel_purchase_plan(plan_id: int, req: CancelPlanRequest | None = None):
+    return _mutate(purchasing.cancel_plan, plan_id,
+                   req or CancelPlanRequest())
 
 
 @app.get("/health")

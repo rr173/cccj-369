@@ -95,7 +95,8 @@ python3 -m pytest -q
 测试覆盖：基础读写与清空、整数/单元格/求和公式、空白按零、引用跟随移动、
 求和分裂与新行排除、删除永久 `#REF`、删光求和为零、`#REF` 传播、
 循环检测与 `#CYCLE` 优先、破除循环、整批回滚、过期修订、移动重排、
-重启持久化、十万行稀疏性能与并发快照一致性。
+重启持久化、十万行稀疏性能与并发快照一致性；以及采购计划的建立/部分下单/
+幂等重试/刷新/换科目/取消、共享额度原子性、报价变更校验、并发与重启续跑。
 
 ## HTTP 接口
 
@@ -186,3 +187,167 @@ POST /sheets/{id}/cells/query
 | `cells` | 仅非空单元格；整数或公式结果（值 / `#REF` / `#CYCLE`） |
 | `formulas` / `formula_terms` | 公式及各项（整数 / 单元格 / 求和），引用存 `row_id` |
 | `formula_sum_ranges` | 求和项的紧凑行 ID 区间，精确表示捕获的成员集合 |
+
+## 采购计划（预算预占与分批下单）
+
+采购员在工作表上选定供应商/报价后，先用报价金额为各行预占预算科目的额度，
+再分几次把预占转为已下单的支出。金额一律是**整数分**（字段名以 `_cents`
+结尾）。所有金额计算在 SQLite 内完成，只做确认与记录，不接外部系统。
+
+### 核心概念
+
+- **预算科目**：有固定额度 `limit_cents`，由所有计划共享。恒等式（每次写入
+  后都成立）：`已下单 + 活跃预占 <= 额度`。
+- **计划**：绑定一份工作表、一个修订号和金额列，选择若干行。每行用永久
+  `row_id` 标识（不是行号），分配一个科目，并**只能选一次**。
+- **行预占**：建立或刷新时读取金额列在指定修订上的**计算结果**。只有正整数
+  才能作为拟采购总额；空白、0、负数、`#REF`/`#CYCLE` 都无效。
+- **下单确认**：一次可为一行或多行确认部分金额。每行金额必须为正且不超过该行
+  剩余预占；确认后等额从预占转为该科目的已下单金额，支出归属确认时所在科目。
+- **刷新**：按当前工作表整份重算。仍存在的原选中行，新预占 =
+  `当前拟采购总额 - 该行累计已下单`（正差额，否则 0）；被删除的行释放剩余预占，
+  之后插入的行（新身份）不会接替它；已下单记录及科目归属不变。
+  仍存在但没有有效金额的行会让整次刷新失败并保留原计划。
+- **取消**：一次释放本计划全部未下单预占，已下单支出继续占用预算。
+
+### 事务、并发与重启
+
+- 每个写操作在 `BEGIN IMMEDIATE` 中先完成全部校验、再统一写入；任何冲突都会
+  回滚，不留部分变更。
+- 工作表批处理提交时，数据库触发器在同一事务里推进跟踪该表的所有活跃计划的
+  `revision`，因此报价编辑与计划写入共用同一写序，结果等价于某个串行顺序。
+- 所有余额都实时从行预占表与下单明细表推导，没有进程内计数；重启后直接
+  继续。幂等记录持久化在 `purchase_orders`，重启后仍可重放。
+
+### HTTP 接口
+
+#### 预算科目
+
+```http
+POST /budget-accounts
+{"code": "RAW-MAT", "name": "原材料", "limit_cents": 5000000}
+```
+
+返回 `id`、`code`、`name`、`limit_cents`、`reserved_cents`、
+`committed_cents`、`available_cents`。`code` 唯一，重复返回 `409`。
+
+- `GET /budget-accounts`：列出全部科目及其实时余额。
+- `GET /budget-accounts/{id}`：单个科目余额。
+
+#### 建立计划
+
+```http
+POST /purchase-plans
+{
+  "sheet_id": 1,
+  "base_revision": 7,
+  "amount_column": "total",
+  "lines": [
+    {"row": 2, "account_id": 1},
+    {"row": 5, "account_id": 2}
+  ]
+}
+```
+
+- `base_revision` 必须是工作表当前修订；过期返回 `409`。
+- 行号按该修订的布局解释；同一行重复提交返回 `422`。
+- 金额列在选定行上必须是正整数（含公式结果），否则 `422`。
+- 任一所选科目额度不足（`已下单 + 预占 + 本次` 超限）→ 整份计划 `409`，
+  不产生任何预占。
+
+返回完整计划（见“查询”），`status` 为 `active`，`revision` 从 1 开始。
+
+#### 分批确认下单
+
+```http
+POST /purchase-plans/{plan_id}/orders
+{
+  "request_id": "po-2026-11-30-01",
+  "items": [
+    {"row": 2, "amount_cents": 120000},
+    {"row_id": 57, "amount_cents": 30000}
+  ]
+}
+```
+
+- 每项用 `row`（当前行号）或 `row_id`（永久身份）二选一，不能都给。
+- 同一请求内每行只能下一次；每行金额为正且不超过该行剩余预占。
+- 确认前逐条校验：原始报价行仍在（同一 `row_id`），当前金额列计算结果仍等于
+  该行最近一次预占所依据的总额。仅调整布局、编辑无关报价不影响下单；
+  报价变动需先刷新，否则 `409`。
+- `request_id` 在计划内唯一。成功后再以**同号同内容**重试，直接返回原确认
+  结果（不再扣预占），即使期间报价、科目或计划状态已变化；同号不同内容
+  返回 `409`。
+- 整单原子：任一明细非法，全部不写。
+
+成功返回：`id`、`plan_id`、`plan_revision`、`request_id`、`total_cents`、
+`created_at`、`items[]`（`line_id`、`row_id`、`account_id`、`amount_cents`）。
+
+#### 刷新
+
+```http
+POST /purchase-plans/{plan_id}/refresh
+{"base_revision": 9, "revision": 3}
+```
+
+两者都可省略：`base_revision` 省略时按当前工作表；`revision` 是计划级乐观
+并发令牌，不匹配返回 `409`。整份计划的余额按**改动后**整体判断，同一次刷新中
+释放的额度可立即复用；任一行失效或超限则整次失败，计划保持原样。
+
+#### 更换科目
+
+```http
+POST /purchase-plans/{plan_id}/reassign
+{"lines": [{"row_id": 57, "account_id": 3}]}
+```
+
+只迁移剩余预占；已下单支出仍归原科目。新科目余额不足时整次失败。
+
+#### 取消
+
+```http
+POST /purchase-plans/{plan_id}/cancel
+{"revision": 4}
+```
+
+释放全部剩余预占，`status` 变为 `cancelled`；已下单金额不变。取消后的计划
+不能再下单、刷新或换科目。
+
+#### 查询
+
+- `GET /purchase-plans`：`?sheet_id=`、`?status=` 过滤，返回计划摘要。
+- `GET /purchase-plans/{plan_id}`：计划详情：
+  - `revision`、`status`、`reserved_cents`、`committed_cents`；
+  - `lines[]`：`row_id`、`current_row`（当前行号）、`row_exists`、
+    `orphaned`、`account_id`、`quote_revision`（金额读取时的修订）、
+    `quoted_total_cents`（预占依据）、`current_total_cents`（当前计算值）、
+    `quote_current`（当前是否仍可下单）、`reserved_cents`、`ordered_cents`；
+  - `orders[]`：每次确认的 `request_id`、金额与明细；
+  - `accounts[]`：本计划涉及科目的额度、预占、已下单、可用。
+- `GET /purchase-plans/{plan_id}/orders`：仅下单记录。
+- `GET /purchase-plans/{plan_id}/audit`：追加式审计日志
+  （`?after_id=&limit=`），可用于对账与故障排查。
+
+行被删除后，刷新会释放其余预占并把该行标记为 `orphaned`（保留身份与下单
+历史）；被删除后即使行号被新行占用也不会恢复。
+
+### 错误码
+
+| 场景 | 状态码 |
+| --- | --- |
+| 未知计划/科目/工作表 | `404` |
+| 工作表 `base_revision` 或计划 `revision` 过期 | `409` |
+| 科目额度不足 | `409` |
+| 行不属于计划 / 行不存在 / 金额非正 / 结构非法 | `422` |
+| 报价已变、行已删除、超出剩余预占、计划非活跃或已取消 | `409` |
+| `request_id` 重复但内容不同 | `409` |
+| 刷新时仍存在的行金额无效 | `422` |
+
+### 数据表
+
+| 表 | 作用 |
+| --- | --- |
+| `budget_accounts` | 预算科目与固定额度 |
+| `purchase_plans` / `purchase_plan_lines` | 计划与行预占（行按 `row_id` 标识，`orphaned` 标记历史行） |
+| `purchase_orders` / `purchase_order_items` | 确认记录、幂等请求号与内容哈希、支出的科目归属 |
+| `purchase_audit` | 追加式事件日志 |
