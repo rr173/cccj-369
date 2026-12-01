@@ -486,6 +486,10 @@ def _orders_payload(conn: sqlite3.Connection, plan_id: int) -> list[dict]:
             "created_at": order["created_at"],
             "items": [
                 {
+                    # Permanent order-detail identifier: later receipts,
+                    # invoices and payments reference this id, and it stays
+                    # valid after cancellation / reassignment / quote edits.
+                    "item_id": item["id"],
                     "line_id": item["line_id"],
                     "row_id": item["row_id"],
                     "account_id": item["account_id"],
@@ -713,6 +717,7 @@ def _order_payload(conn: sqlite3.Connection, order_id: int) -> dict:
         "created_at": order["created_at"],
         "items": [
             {
+                "item_id": item["id"],
                 "line_id": item["line_id"],
                 "row_id": item["row_id"],
                 "account_id": item["account_id"],

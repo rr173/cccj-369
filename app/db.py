@@ -258,6 +258,131 @@ CREATE TABLE IF NOT EXISTS quote_draft_base_cells (
     PRIMARY KEY (draft_id, origin_row_id, col_name)
 );
 
+-- ---------------------------------------------------------------------------
+-- Receipts and invoices against confirmed purchase orders
+-- ---------------------------------------------------------------------------
+-- The confirmed order items in ``purchase_order_items`` are the authoritative
+-- basis for warehouse receipts and invoice approval. Their autoincrement ``id``
+-- is the permanent *order detail* identifier (``item_id``) later endpoints
+-- reference; items written by earlier builds already have one, so old orders
+-- participate without a backfill. Cancelling the plan, reassigning its budget
+-- account or deleting the quote row afterwards never changes the confirmed
+-- amount recorded there: receipts and invoices read that stored amount, never
+-- the live worksheet.
+--
+-- A warehouse receipt has one positive entry per order item; a return has one
+-- positive entry pointing at the acceptance receipt it reduces. Thus a
+-- receipt's net (original - cumulative returns) can never go below zero.
+CREATE TABLE IF NOT EXISTS receipt_documents (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    order_id    INTEGER NOT NULL REFERENCES purchase_orders(id),
+    receipt_no  TEXT NOT NULL,
+    -- 'receipt' = goods accepted, 'return' = goods sent back.
+    kind        TEXT NOT NULL CHECK (kind IN ('receipt', 'return')),
+    created_at  TEXT NOT NULL DEFAULT (datetime('now')),
+    UNIQUE (order_id, receipt_no)
+);
+CREATE INDEX IF NOT EXISTS idx_receipt_docs_order
+    ON receipt_documents(order_id, id);
+
+CREATE TABLE IF NOT EXISTS receipt_entries (
+    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+    receipt_document_id INTEGER NOT NULL REFERENCES receipt_documents(id),
+    item_id             INTEGER NOT NULL REFERENCES purchase_order_items(id),
+    kind                TEXT NOT NULL CHECK (kind IN ('receipt', 'return')),
+    -- For a return entry: the acceptance receipt it is deducted from.
+    return_of_receipt_id INTEGER REFERENCES receipt_entries(id),
+    quantity_cents      INTEGER NOT NULL CHECK (quantity_cents > 0),
+    created_at          TEXT NOT NULL DEFAULT (datetime('now')),
+    CHECK (
+        (kind = 'receipt' AND return_of_receipt_id IS NULL)
+        OR (kind = 'return' AND return_of_receipt_id IS NOT NULL)
+    )
+);
+CREATE INDEX IF NOT EXISTS idx_receipt_entries_item
+    ON receipt_entries(item_id, kind, id);
+CREATE INDEX IF NOT EXISTS idx_receipt_entries_return_of
+    ON receipt_entries(return_of_receipt_id);
+CREATE INDEX IF NOT EXISTS idx_receipt_entries_document
+    ON receipt_entries(receipt_document_id, id);
+-- A receipt document carries one entry per order item at most.
+CREATE UNIQUE INDEX IF NOT EXISTS idx_receipt_entries_doc_item
+    ON receipt_entries(receipt_document_id, item_id);
+
+-- Invoices are approved by (plan, invoice_no); numbers are never reused. The
+-- whole invoice is one document and is approved, voided or paid as a unit.
+CREATE TABLE IF NOT EXISTS invoice_documents (
+    id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+    order_id           INTEGER NOT NULL REFERENCES purchase_orders(id),
+    invoice_no         TEXT NOT NULL,
+    total_cents        INTEGER NOT NULL CHECK (total_cents > 0),
+    -- approved -> paid, or approved -> voided (unpaid only).
+    status             TEXT NOT NULL DEFAULT 'approved'
+                       CHECK (status IN ('approved', 'paid', 'voided')),
+    approved_at        TEXT NOT NULL DEFAULT (datetime('now')),
+    voided_at          TEXT,
+    paid_at            TEXT,
+    payment_request_id TEXT,
+    -- Snapshot returned verbatim when the same payment is registered again.
+    payment_json       TEXT,
+    UNIQUE (order_id, invoice_no),
+    UNIQUE (order_id, payment_request_id)
+);
+CREATE INDEX IF NOT EXISTS idx_invoices_order
+    ON invoice_documents(order_id, id);
+
+CREATE TABLE IF NOT EXISTS invoice_lines (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    invoice_id   INTEGER NOT NULL REFERENCES invoice_documents(id),
+    item_id      INTEGER NOT NULL REFERENCES purchase_order_items(id),
+    amount_cents INTEGER NOT NULL CHECK (amount_cents > 0),
+    UNIQUE (invoice_id, item_id)
+);
+CREATE INDEX IF NOT EXISTS idx_invoice_lines_invoice
+    ON invoice_lines(invoice_id);
+CREATE INDEX IF NOT EXISTS idx_invoice_lines_item
+    ON invoice_lines(item_id);
+
+-- The fixed set of receipts the client offered as evidence for an invoice
+-- line at approval time. Reallocation of an unpaid invoice may only use these
+-- receipts; a later acceptance receipt never silently becomes evidence for an
+-- already-approved invoice.
+CREATE TABLE IF NOT EXISTS invoice_line_receipts (
+    invoice_line_id INTEGER NOT NULL REFERENCES invoice_lines(id),
+    receipt_id      INTEGER NOT NULL REFERENCES receipt_entries(id),
+    PRIMARY KEY (invoice_line_id, receipt_id)
+);
+CREATE INDEX IF NOT EXISTS idx_invoice_line_receipts_receipt
+    ON invoice_line_receipts(receipt_id);
+
+-- How much of each receipt currently covers each invoice line. ``approved``
+-- rows describe unpaid invoices and may be re-assigned while keeping every
+-- unpaid invoice fully covered; ``paid`` rows are frozen at payment time and
+-- can never be released by a return.
+CREATE TABLE IF NOT EXISTS invoice_line_allocations (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    invoice_line_id INTEGER NOT NULL REFERENCES invoice_lines(id),
+    receipt_id      INTEGER NOT NULL REFERENCES receipt_entries(id),
+    role            TEXT NOT NULL CHECK (role IN ('approved', 'paid')),
+    amount_cents    INTEGER NOT NULL CHECK (amount_cents > 0),
+    created_at      TEXT NOT NULL DEFAULT (datetime('now')),
+    UNIQUE (invoice_line_id, receipt_id, role)
+);
+CREATE INDEX IF NOT EXISTS idx_allocations_receipt
+    ON invoice_line_allocations(receipt_id, role);
+CREATE INDEX IF NOT EXISTS idx_allocations_line
+    ON invoice_line_allocations(invoice_line_id, role);
+
+CREATE TABLE IF NOT EXISTS settlement_audit (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    order_id     INTEGER,
+    event_type   TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    created_at   TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_settlement_audit_order
+    ON settlement_audit(order_id, id);
+
 -- Whenever a worksheet batch commits, active plans that track it advance
 -- their revision in the same transaction. Concurrency/write serialisation
 -- therefore applies to plan operations and sheet edits alike.

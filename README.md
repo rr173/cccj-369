@@ -106,6 +106,157 @@ Excel 导入导出。Python + FastAPI + SQLite，单文件数据库，重启后�
 冲突不匹配，都返回 `409` 且不改正式表。请求内每个冲突单元格都必须给出
 明确的 `official` / `draft` 选择；多给、漏给或指向非冲突单元格都返回 `409`。
 
+## 验收核准与付款（仓库 / 财务）
+
+已确认采购单是验收与发票核准的唯一依据。金额仍全部是**整数分**，只登记与
+核对，不接银行。仓库与财务共用同一写锁和 `BEGIN IMMEDIATE` 事务，因此并发
+操作等价于某个串行顺序，重启后从同一 SQLite 文件继续。
+
+### 核心概念
+
+- **订单明细标识**：每次确认下单的每条明细（`purchase_order_items` 行）都
+  有永久 `item_id`（该表自增主键）。后续验收、退货、发票、付款都引用它。
+  旧订单的明细行本来就带这个 id，**无需回填**即可被新接口引用。
+  `GET /purchase-orders/{id}`、计划查询的 `orders[].items[].item_id` 都会返回。
+- **确认金额不变**：验收/发票以上述表里记录的确认金额为准，从不读取工作表。
+  因此计划后来取消、科目变更、报价行删除，都不影响已确认明细的资格与
+  原有预算记账。
+- **验收单**：一次请求为**一条订单明细**登记一张验收单，金额为正。同一明细
+  的验收净额（验收合计 − 退货合计）不得超过确认金额。
+- **退货**：对**指定验收单**分次登记正金额退货。该验收单净额（原额 − 累计
+  退货）不得为负。退货释放的订单额度可以重新验收，但新验收单不会自动成为
+  旧发票的凭据（见下）。
+- **发票核准**：按订单和唯一票号整张提交；每条发票明细给出**不同的**订单
+  明细、正金额和可为它作凭据的验收单清单。清单内每张验收单必须属于该明细，
+  金额可由多张验收单分摊。清单在该发票明细核准后固定，新验收单不会补入。
+- **共享覆盖**：同一订单所有“已核准未付款”的发票明细必须能同时足额分摊。
+  核准新发票或登记退货后，只要仍能同时足额覆盖就允许操作，原先未付款的分摊
+  可以整体改派；若不足，**整次拒绝**、不留部分变更。
+- **撤销**：可撤销未付款的发票以释放覆盖额度；已付款发票不能撤销。
+- **付款**：整张发票一次付清。服务记录每条明细实际使用的验收单与金额，
+  并把它们固定为不可释放。已付款的归属固定：退货不能动用任何一张验收单上
+  **已经用于付款**的金额，即使同一明细还有其他空闲验收单。
+  同一发票重复登记付款直接返回原付款结果（不重复占用额度）。
+- **查询**：可查各验收单原额 / 累计退货 / 净额 / 已付款 / 可用，
+  可查订单的发票状态（`approved` / `paid` / `voided`）与已付款分摊凭据。
+- **拒绝**：跨订单或跨明细的引用、未知标识、无效金额均拒绝；一张发票只要
+  有一条明细无法核准或付款，其他明细也不生效（整单原子）。
+
+### HTTP 接口
+
+以下接口中的 `{order_id}` 均为**确认下单**（`POST /purchase-plans/{id}/orders`）
+返回的 `id`。
+
+#### 查询订单明细标识
+
+```http
+GET /purchase-orders/{order_id}
+GET /purchase-orders/{order_id}/audit?after_id=&limit=
+```
+
+返回订单的 `items[]`，每项含 `item_id`、`confirmed_cents`、`accepted_cents`、
+`returned_cents`、`net_cents`、`remaining_to_receive_cents`。旧订单同样适用。
+
+#### 登记验收单
+
+```http
+POST /purchase-orders/{order_id}/receipts
+{"item_id": 3, "amount_cents": 6000, "receipt_no": "RCV-001"}
+```
+
+`receipt_no` 可省略（按 `RCV-00001` 依次分配），同一订单内唯一，重复返回
+`409`。超出该明细确认净额 → `409`。
+
+返回该验收单：`id`、`receipt_no`、`item_id`、`original_cents`、
+`returned_cents`、`net_cents`、`paid_cents`、`available_cents`。
+
+```http
+GET /purchase-orders/{order_id}/receipts
+GET /purchase-orders/{order_id}/receipts/{receipt_id}
+```
+
+返回 `receipts[]`（每张验收单的原额、累计退货、净额、已付款、可用）
+与 `items[]`（每条明细的确认 / 验收 / 退货 / 净额 / 待验收）。
+
+#### 登记退货
+
+```http
+POST /purchase-orders/{order_id}/receipts/{receipt_id}/returns
+{"amount_cents": 2000, "return_no": "RTN-001"}
+```
+
+金额为正，只登记到指定验收单。该验收单净额不得为负，且不得动用已用于付款
+的金额 → 否则 `409`。若退货会使任一未付款发票不再足额覆盖，整次 `409`
+回滚。
+
+#### 核准整张发票
+
+```http
+POST /purchase-orders/{order_id}/invoices
+{
+  "invoice_no": "INV-2026-12-01",
+  "lines": [
+    {"item_id": 3, "amount_cents": 6000, "receipt_ids": [1, 2]},
+    {"item_id": 4, "amount_cents": 4000, "receipt_ids": [3]}
+  ]
+}
+```
+
+- `invoice_no` 在同一订单内不得重复（`409`）。
+- 每条明细必须是本订单的不同明细；`receipt_ids` 内每张验收单必须属于该明细
+  且为验收单（退货单不可作凭据），跨订单 / 跨明细 → `422`。
+- 整张发票要么全部核准、要么全部不生效。
+
+返回 `status`、`total_cents`、`lines[]`（含 `receipt_ids` 与当前
+`allocations`）。
+
+```http
+GET /purchase-orders/{order_id}/invoices
+GET /purchase-orders/{order_id}/invoices/{invoice_id}
+```
+
+`invoices` 列表附带 `summary`（已核准未付、已付、已撤销金额汇总）。
+
+#### 撤销未付款发票
+
+```http
+POST /purchase-orders/{order_id}/invoices/{invoice_id}/void
+```
+
+释放其覆盖额度；已付款 → `409`，已撤销再次撤销 → `409`。
+
+#### 登记付款（整张发票一次付清）
+
+```http
+POST /purchase-orders/{order_id}/invoices/{invoice_id}/payments
+{"request_id": "PAY-2026-12-01-1"}
+```
+
+付款前会整体求解同一订单所有未付款发票的覆盖，确保付完这张后其余仍足额
+覆盖。返回每条明细实际使用的验收单 `allocations[]`。已付款发票再次登记
+付款返回原结果；`request_id` 在同订单内不得被另一张发票占用。
+
+### 错误码
+
+| 场景 | 状态码 |
+| --- | --- |
+| 未知订单 / 明细 / 验收单 / 发票 | `404` |
+| 跨订单 / 跨明细引用、退货单当验收单、金额非正或结构非法 | `422` |
+| 验收净额超确认金额、验收单净额将为负、动用了已付款金额 | `409` |
+| 票号重复、覆盖不足 / 会让未付款发票失去覆盖、重复撤销或撤销已付款 | `409` |
+| 付款请求号被其他发票占用、付款已撤销发票 | `409` |
+
+### 数据表
+
+| 表 | 作用 |
+| --- | --- |
+| `purchase_order_items` | 确认明细；其 `id` 即永久 `item_id`，也是确认金额基准 |
+| `receipt_documents` / `receipt_entries` | 验收与退货单据；退货记录其来源验收单 |
+| `invoice_documents` / `invoice_lines` | 按订单 + 票号的整张发票与明细 |
+| `invoice_line_receipts` | 每条发票明细固定的可用验收单清单 |
+| `invoice_line_allocations` | 分摊：`approved`（未付款，可改派）与 `paid`（已固定） |
+| `settlement_audit` | 追加式验收 / 退货 / 核准 / 撤销 / 付款日志 |
+
 ## 本地运行
 
 需要 Python 3.11+。
@@ -147,6 +298,10 @@ python3 -m pytest -q
 查询、三方合并（含移动后按行身份对照、改回起点、同值合流）、逐单元格冲突
 解决与不匹配选择、行删除与插入空档冲突、空表插入、发布公式引用与原有公式
 不扩大、采购计划续用行身份、发布回滚与重启持久化。
+结算测试（`tests/test_settlement.py`）覆盖：旧订单明细标识可用、验收净额上限、
+分次退货不越界、退货释放额度可重验收、跨订单/跨明细与非法金额拒绝、发票
+多验收单分摊、票号唯一、未付款改派与整单原子、撤销、退货与已付款固定、
+付款幂等与整单付清、并发验收/核准、重启续跑与审计。
 
 ## HTTP 接口
 

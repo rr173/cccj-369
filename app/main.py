@@ -9,7 +9,7 @@ from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
-from . import drafts, purchasing, service
+from . import drafts, purchasing, service, settlement
 from .db import connect, init_db, write_lock
 from .draft_models import CreateDraftRequest, PublishDraftRequest
 from .errors import InvalidBatch, NotFound, SheetError
@@ -25,6 +25,12 @@ from .purchasing_models import (
     CreatePlanRequest,
     ReassignRequest,
     RefreshPlanRequest,
+)
+from .settlement_models import (
+    ApproveInvoiceRequest,
+    CreateReceiptRequest,
+    CreateReturnRequest,
+    PayInvoiceRequest,
 )
 
 
@@ -291,6 +297,72 @@ def publish_quote_draft(draft_id: int, req: PublishDraftRequest):
 @app.get("/drafts/{draft_id}/published")
 def published_quote_draft(draft_id: int):
     return _read(drafts.published_payload, draft_id)
+
+
+# --------------------------------------------------------------------------
+# receipts, returns, invoices and payments (warehouse / finance)
+#
+# These share the same write lock and BEGIN IMMEDIATE discipline as the
+# worksheet and purchasing endpoints, so concurrent warehouse and finance
+# operations observe some serial order. Every document is scoped to one
+# confirmed purchase order; references outside it are rejected.
+# --------------------------------------------------------------------------
+@app.get("/purchase-orders/{order_id}")
+def get_confirmed_order(order_id: int):
+    return _read(settlement.get_order, order_id)
+
+
+@app.get("/purchase-orders/{order_id}/audit")
+def get_settlement_audit(order_id: int, after_id: int = 0,
+                         limit: int = 500):
+    return _read(settlement.settlement_audit, order_id, after_id, limit)
+
+
+@app.post("/purchase-orders/{order_id}/receipts", status_code=201)
+def create_receipt(order_id: int, req: CreateReceiptRequest):
+    return _mutate(settlement.create_receipt, order_id, req)
+
+
+@app.get("/purchase-orders/{order_id}/receipts")
+def list_receipts(order_id: int):
+    return _read(settlement.list_receipts, order_id)
+
+
+@app.post("/purchase-orders/{order_id}/receipts/{receipt_id}/returns",
+          status_code=201)
+def create_return(order_id: int, receipt_id: int,
+                  req: CreateReturnRequest):
+    return _mutate(settlement.register_return, order_id, receipt_id, req)
+
+
+@app.post("/purchase-orders/{order_id}/invoices", status_code=201)
+def approve_invoice(order_id: int, req: ApproveInvoiceRequest):
+    return _mutate(settlement.approve_invoice, order_id, req)
+
+
+@app.get("/purchase-orders/{order_id}/invoices")
+def list_invoices(order_id: int):
+    return _read(settlement.list_invoices, order_id)
+
+
+@app.get("/purchase-orders/{order_id}/receipts/{receipt_id}")
+def get_receipt(order_id: int, receipt_id: int):
+    return _read(settlement.get_receipt, order_id, receipt_id)
+
+
+@app.get("/purchase-orders/{order_id}/invoices/{invoice_id}")
+def get_invoice(order_id: int, invoice_id: int):
+    return _read(settlement.get_invoice, order_id, invoice_id)
+
+
+@app.post("/purchase-orders/{order_id}/invoices/{invoice_id}/void")
+def void_invoice(order_id: int, invoice_id: int):
+    return _mutate(settlement.void_invoice, order_id, invoice_id)
+
+
+@app.post("/purchase-orders/{order_id}/invoices/{invoice_id}/payments")
+def pay_invoice(order_id: int, invoice_id: int, req: PayInvoiceRequest):
+    return _mutate(settlement.pay_invoice, order_id, invoice_id, req)
 
 
 @app.get("/health")
