@@ -48,3 +48,11 @@ class InvalidRequest(SheetError):
     """A purchasing request is semantically invalid."""
 
     status_code = 422
+
+
+class MergeConflict(Conflict):
+    """A draft cannot be published; carries structured conflict details."""
+
+    def __init__(self, message: str, payload: dict | None = None) -> None:
+        super().__init__(message)
+        self.payload = payload or {}

@@ -34,7 +34,22 @@ from .models import (
 # --------------------------------------------------------------------------
 def _load_sheet(conn: sqlite3.Connection, sheet_id: int) -> sqlite3.Row:
     row = conn.execute(
-        "SELECT id, columns_json, revision FROM sheets WHERE id=?",
+        "SELECT id, columns_json, revision, kind FROM sheets WHERE id=?",
+        (sheet_id,),
+    ).fetchone()
+    if row is None:
+        raise NotFound(f"sheet {sheet_id} not found")
+    if row["kind"] != "official":
+        # Drafts are private working copies: the shared quotation endpoints
+        # must behave as if they did not exist.
+        raise NotFound(f"sheet {sheet_id} not found")
+    return row
+
+
+def _load_sheet_any(conn: sqlite3.Connection, sheet_id: int) -> sqlite3.Row:
+    """Load a sheet of either kind; used internally by the draft engine."""
+    row = conn.execute(
+        "SELECT id, columns_json, revision, kind FROM sheets WHERE id=?",
         (sheet_id,),
     ).fetchone()
     if row is None:
@@ -194,8 +209,6 @@ def _row_id_at(order: list[int], row_number: int) -> int:
 
 def _set_integer(conn: sqlite3.Connection, sheet_id: int, row_id: int,
                  column: str, value: int) -> None:
-    # Removing the formula row cascades to its terms/ranges/members before
-    # the cell projection is rebuilt during recalculation.
     conn.execute(
         "DELETE FROM formulas WHERE sheet_id=? AND row_id=? AND col_name=?",
         (sheet_id, row_id, column),
@@ -228,14 +241,7 @@ def _set_formula(conn: sqlite3.Connection, sheet_id: int, row_id: int,
                  column: str, formula: FormulaInput, order: list[int],
                  columns: list[str]) -> None:
     # Remove whatever occupied the cell before (integer or old formula).
-    conn.execute(
-        "DELETE FROM cells WHERE sheet_id=? AND row_id=? AND col_name=?",
-        (sheet_id, row_id, column),
-    )
-    conn.execute(
-        "DELETE FROM formulas WHERE sheet_id=? AND row_id=? AND col_name=?",
-        (sheet_id, row_id, column),
-    )
+    _clear_cell(conn, sheet_id, row_id, column)
     cur = conn.execute(
         "INSERT INTO formulas (sheet_id, row_id, col_name) VALUES (?, ?, ?)",
         (sheet_id, row_id, column),
@@ -282,6 +288,44 @@ def _set_formula(conn: sqlite3.Connection, sheet_id: int, row_id: int,
             )
 
 
+def apply_edits(conn: sqlite3.Connection, sheet_id: int,
+                columns: list[str], edits: list) -> None:
+    """Apply an ordered edit list to a sheet, without revision bookkeeping.
+
+    Callers own the surrounding transaction. The draft engine reuses this so
+    a draft has exactly the same edit semantics as the official sheet.
+    """
+    order = _alive_rows(conn, sheet_id)
+    for edit in edits:
+        if isinstance(edit, InsertRowsOp):
+            _insert_rows(order, edit.position, edit.count,
+                         sheet_id, conn)
+        elif isinstance(edit, DeleteRowsOp):
+            _delete_rows(order, edit.from_row, edit.to_row,
+                         sheet_id, conn)
+        elif isinstance(edit, MoveRowsOp):
+            _move_rows(order, edit.from_row, edit.to_row,
+                       edit.position)
+        elif isinstance(edit, SetIntegerOp):
+            _check_column(columns, edit.column)
+            row_id = _row_id_at(order, edit.row)
+            _set_integer(conn, sheet_id, row_id, edit.column,
+                         edit.value)
+        elif isinstance(edit, ClearCellOp):
+            _check_column(columns, edit.column)
+            row_id = _row_id_at(order, edit.row)
+            _clear_cell(conn, sheet_id, row_id, edit.column)
+        elif isinstance(edit, SetFormulaOp):
+            _check_column(columns, edit.column)
+            row_id = _row_id_at(order, edit.row)
+            _set_formula(conn, sheet_id, row_id, edit.column,
+                         edit.formula, order, columns)
+        else:  # pragma: no cover - pydantic guarantees exhaustiveness
+            raise InvalidBatch("unknown edit type")
+    _renumber(conn, sheet_id, order)
+    recalc.recalc_sheet(conn, sheet_id)
+
+
 def apply_batch(conn: sqlite3.Connection, sheet_id: int,
                 req: BatchRequest) -> dict:
     # One immediate transaction covers the whole batch: readers keep their
@@ -295,37 +339,7 @@ def apply_batch(conn: sqlite3.Connection, sheet_id: int,
                 f"current revision is {sheet['revision']}"
             )
         columns = json.loads(sheet["columns_json"])
-        order = _alive_rows(conn, sheet_id)
-
-        for edit in req.edits:
-            if isinstance(edit, InsertRowsOp):
-                _insert_rows(order, edit.position, edit.count,
-                             sheet_id, conn)
-            elif isinstance(edit, DeleteRowsOp):
-                _delete_rows(order, edit.from_row, edit.to_row,
-                             sheet_id, conn)
-            elif isinstance(edit, MoveRowsOp):
-                _move_rows(order, edit.from_row, edit.to_row,
-                           edit.position)
-            elif isinstance(edit, SetIntegerOp):
-                _check_column(columns, edit.column)
-                row_id = _row_id_at(order, edit.row)
-                _set_integer(conn, sheet_id, row_id, edit.column,
-                             edit.value)
-            elif isinstance(edit, ClearCellOp):
-                _check_column(columns, edit.column)
-                row_id = _row_id_at(order, edit.row)
-                _clear_cell(conn, sheet_id, row_id, edit.column)
-            elif isinstance(edit, SetFormulaOp):
-                _check_column(columns, edit.column)
-                row_id = _row_id_at(order, edit.row)
-                _set_formula(conn, sheet_id, row_id, edit.column,
-                             edit.formula, order, columns)
-            else:  # pragma: no cover - pydantic guarantees exhaustiveness
-                raise InvalidBatch("unknown edit type")
-
-        _renumber(conn, sheet_id, order)
-        recalc.recalc_sheet(conn, sheet_id)
+        apply_edits(conn, sheet_id, columns, list(req.edits))
         conn.execute(
             "UPDATE sheets SET revision=revision+1 WHERE id=?",
             (sheet_id,),
@@ -454,6 +468,13 @@ def read_cells(conn: sqlite3.Connection, sheet_id: int,
                column: str | None, from_row: int, to_row: int,
                columns: list[str]) -> dict:
     sheet = _load_sheet(conn, sheet_id)
+    return _read_cells_for(conn, sheet, column, from_row, to_row, columns)
+
+
+def _read_cells_for(conn: sqlite3.Connection, sheet: sqlite3.Row,
+                    column: str | None, from_row: int, to_row: int,
+                    columns: list[str]) -> dict:
+    sheet_id = sheet["id"]
     alive = _alive_rows(conn, sheet_id)
     if to_row > len(alive):
         raise InvalidBatch(f"to_row {to_row} exceeds row count {len(alive)}")
@@ -476,3 +497,20 @@ def read_cells(conn: sqlite3.Connection, sheet_id: int,
         "revision": sheet["revision"],
         "rows": rows_out,
     }
+
+
+def read_draft_cells(conn: sqlite3.Connection, draft_sheet_id: int,
+                     column: str | None, from_row: int, to_row: int) -> dict:
+    """Read model for a draft's private working sheet."""
+    sheet = _load_sheet_any(conn, draft_sheet_id)
+    if sheet["kind"] != "draft":
+        raise NotFound(f"draft sheet {draft_sheet_id} not found")
+    columns = json.loads(sheet["columns_json"])
+    alive = _alive_rows(conn, sheet["id"])
+    if not alive:
+        if 1 <= from_row <= to_row:
+            # An empty draft still answers a read of its (empty) layout.
+            return {"sheet_id": draft_sheet_id,
+                    "revision": sheet["revision"], "rows": []}
+        raise InvalidBatch("row out of range for an empty draft")
+    return _read_cells_for(conn, sheet, column, from_row, to_row, columns)

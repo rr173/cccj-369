@@ -9,8 +9,9 @@ from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
-from . import purchasing, service
+from . import drafts, purchasing, service
 from .db import connect, init_db, write_lock
+from .draft_models import CreateDraftRequest, PublishDraftRequest
 from .errors import InvalidBatch, NotFound, SheetError
 from .models import (
     BatchRequest,
@@ -46,10 +47,12 @@ app = FastAPI(
 
 @app.exception_handler(SheetError)
 async def _sheet_error_handler(request: Request, exc: SheetError) -> JSONResponse:
-    return JSONResponse(
-        status_code=exc.status_code,
-        content={"error": type(exc).__name__, "detail": str(exc)},
-    )
+    content = {"error": type(exc).__name__, "detail": str(exc)}
+    payload = getattr(exc, "payload", None)
+    if payload:
+        # Structured merge conflicts list the exact cells / gaps involved.
+        content["conflict"] = jsonable_encoder(payload)
+    return JSONResponse(status_code=exc.status_code, content=content)
 
 
 @app.exception_handler(RequestValidationError)
@@ -67,9 +70,9 @@ async def _validation_error_handler(
 
 def get_columns(conn, sheet_id: int) -> list[str]:
     row = conn.execute(
-        "SELECT columns_json FROM sheets WHERE id=?", (sheet_id,)
+        "SELECT columns_json, kind FROM sheets WHERE id=?", (sheet_id,)
     ).fetchone()
-    if row is None:
+    if row is None or row["kind"] != "official":
         raise NotFound(f"sheet {sheet_id} not found")
     return json.loads(row["columns_json"])
 
@@ -229,6 +232,65 @@ def reassign_purchase_lines(plan_id: int, req: ReassignRequest):
 def cancel_purchase_plan(plan_id: int, req: CancelPlanRequest | None = None):
     return _mutate(purchasing.cancel_plan, plan_id,
                    req or CancelPlanRequest())
+
+
+# --------------------------------------------------------------------------
+# quotation drafts: private editable copies, merge preview and publish
+# --------------------------------------------------------------------------
+@app.post("/sheets/{sheet_id}/drafts", status_code=201)
+def create_quote_draft(sheet_id: int, req: CreateDraftRequest | None = None):
+    return _mutate(drafts.create_draft, sheet_id,
+                   req or CreateDraftRequest())
+
+
+@app.get("/drafts")
+def list_quote_drafts(sheet_id: int | None = None,
+                      status: str | None = None):
+    return _read(drafts.list_drafts, sheet_id, status)
+
+
+@app.get("/drafts/{draft_id}")
+def get_quote_draft(draft_id: int):
+    return _read(drafts.get_draft, draft_id)
+
+
+@app.get("/drafts/{draft_id}/layout")
+def get_draft_layout(draft_id: int):
+    return _read(drafts.draft_layout, draft_id)
+
+
+@app.post("/drafts/{draft_id}/batch")
+def draft_batch_edit(draft_id: int, req: BatchRequest):
+    return _mutate(drafts.apply_draft_batch, draft_id, req)
+
+
+@app.get("/drafts/{draft_id}/cells")
+def read_draft_cells(draft_id: int, column: str | None = None,
+                     from_row: int = 1, to_row: int = 1):
+    if to_row < from_row:
+        raise InvalidBatch("to_row must be >= from_row")
+    return _read(drafts.read_draft_cells, draft_id, column, from_row, to_row)
+
+
+@app.post("/drafts/{draft_id}/cells/query")
+def read_draft_cells_post(draft_id: int, req: ReadCellsRequest):
+    return _read(drafts.read_draft_cells, draft_id, req.column,
+                 req.from_row, req.to_row)
+
+
+@app.get("/drafts/{draft_id}/preview")
+def preview_quote_draft(draft_id: int):
+    return _read(drafts.preview_draft, draft_id)
+
+
+@app.post("/drafts/{draft_id}/publish")
+def publish_quote_draft(draft_id: int, req: PublishDraftRequest):
+    return _mutate(drafts.publish_draft, draft_id, req)
+
+
+@app.get("/drafts/{draft_id}/published")
+def published_quote_draft(draft_id: int):
+    return _read(drafts.published_payload, draft_id)
 
 
 @app.get("/health")

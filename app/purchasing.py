@@ -151,10 +151,12 @@ def _positions(conn: sqlite3.Connection, sheet_id: int) -> dict[int, int]:
 
 def _load_sheet(conn: sqlite3.Connection, sheet_id: int) -> sqlite3.Row:
     row = conn.execute(
-        "SELECT id, columns_json, revision FROM sheets WHERE id=?",
+        "SELECT id, columns_json, revision, kind FROM sheets WHERE id=?",
         (sheet_id,),
     ).fetchone()
-    if row is None:
+    if row is None or row["kind"] != "official":
+        # Purchase plans only ever price against the shared official sheet;
+        # a draft's private working copy is not a valid plan target.
         raise NotFound(f"sheet {sheet_id} not found")
     return row
 

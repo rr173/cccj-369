@@ -33,6 +33,12 @@ CREATE TABLE IF NOT EXISTS sheets (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
     columns_json TEXT NOT NULL,
     revision    INTEGER NOT NULL DEFAULT 1,
+    -- 'official' sheets are the shared quotations; 'draft' sheets are the
+    -- private working copy behind a quote draft. Official endpoints refuse
+    -- to serve a draft sheet, so a draft is invisible to the shared table
+    -- and to purchase plans until it is published.
+    kind        TEXT NOT NULL DEFAULT 'official'
+                CHECK (kind IN ('official', 'draft')),
     created_at  TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
@@ -200,6 +206,58 @@ CREATE TABLE IF NOT EXISTS purchasing_meta (
     value TEXT NOT NULL
 );
 
+-- ---------------------------------------------------------------------------
+-- Quotation drafts (review + merge before touching the official sheet)
+-- ---------------------------------------------------------------------------
+-- A draft is a private, fully-functional sheet (``sheets.kind='draft'``)
+-- copied from the official sheet at a base revision. Editing it reuses the
+-- normal batch engine, but official endpoints never serve it, so the shared
+-- quotation and purchase plans only observe it after it is published.
+CREATE TABLE IF NOT EXISTS quote_drafts (
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    source_sheet_id   INTEGER NOT NULL REFERENCES sheets(id),
+    draft_sheet_id    INTEGER NOT NULL REFERENCES sheets(id),
+    base_revision     INTEGER NOT NULL,
+    status            TEXT NOT NULL DEFAULT 'open'
+                      CHECK (status IN ('open', 'published')),
+    -- Base layout as a JSON array of official row ids in visible order.
+    base_layout_json  TEXT NOT NULL,
+    created_at        TEXT NOT NULL DEFAULT (datetime('now')),
+    published_at      TEXT,
+    -- Official revision produced by the publish (and the draft revision the
+    -- reviewer approved), so the published state stays queryable.
+    published_source_revision INTEGER,
+    published_draft_revision  INTEGER,
+    -- Snapshot of what the publish applied, returned by the published view.
+    published_result_json     TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_drafts_source ON quote_drafts(source_sheet_id);
+CREATE INDEX IF NOT EXISTS idx_drafts_sheet  ON quote_drafts(draft_sheet_id);
+
+-- Maps every copied draft row back to the official row identity it came from.
+-- Rows inserted inside the draft have no entry here and are identified by
+-- their draft-local row id.
+CREATE TABLE IF NOT EXISTS quote_draft_rows (
+    draft_id      INTEGER NOT NULL REFERENCES quote_drafts(id),
+    draft_row_id  INTEGER NOT NULL,
+    origin_row_id INTEGER NOT NULL REFERENCES sheet_rows(id),
+    PRIMARY KEY (draft_id, draft_row_id)
+);
+CREATE INDEX IF NOT EXISTS idx_draft_rows_origin
+    ON quote_draft_rows(draft_id, origin_row_id);
+
+-- Snapshot of every non-blank base cell, in semantic form (formula terms
+-- expressed with official row identities and sum intervals). Comparison
+-- needs the state the draft started from, which the live official sheet no
+-- longer necessarily holds.
+CREATE TABLE IF NOT EXISTS quote_draft_base_cells (
+    draft_id      INTEGER NOT NULL REFERENCES quote_drafts(id),
+    origin_row_id INTEGER NOT NULL,
+    col_name      TEXT NOT NULL,
+    content_json  TEXT NOT NULL,
+    PRIMARY KEY (draft_id, origin_row_id, col_name)
+);
+
 -- Whenever a worksheet batch commits, active plans that track it advance
 -- their revision in the same transaction. Concurrency/write serialisation
 -- therefore applies to plan operations and sheet edits alike.
@@ -238,6 +296,11 @@ _MIGRATIONS: tuple[tuple[str, str, str], ...] = (
     ("purchase_orders", "plan_revision",
      "ALTER TABLE purchase_orders "
      "ADD COLUMN plan_revision INTEGER NOT NULL DEFAULT 0"),
+    ("sheets", "kind",
+     "ALTER TABLE sheets "
+     "ADD COLUMN kind TEXT NOT NULL DEFAULT 'official'"),
+    ("quote_drafts", "published_result_json",
+     "ALTER TABLE quote_drafts ADD COLUMN published_result_json TEXT"),
 )
 
 

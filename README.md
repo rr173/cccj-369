@@ -60,6 +60,52 @@ Excel 导入导出。Python + FastAPI + SQLite，单文件数据库，重启后�
   长段空白不会被逐行探查；公式成员通过稀疏索引二分定位。
 - 自动化验证里有十万行、稀疏写入、两个近全列汇总的性能用例与并发用例。
 
+## 报价草稿（可预览、可合并）
+
+采购员可以从一张正式报价表建立**草稿**，在独立视图里填写、清空、改公式、
+插入空行，提交审核时由服务与正式表三方合并。草稿是完整的私有工作表，
+正式表接口与采购计划都看不到它；只有发布成功后，改动才进入正式表。
+
+### 核心语义
+
+- **创建**：草稿从正式表某一修订复制。复制集合包含全部可见行，以及被
+  任意公式单元格引用或求和区间捕获的行身份；这样草稿里的每条公式引用都
+  仍指向同一条原行，之后在草稿里移动、删除、插入都不会改变引用目标。
+- **独立编辑**：草稿有自己的 `draft_sheet_id`，编辑复用与正式表完全相同的
+  批处理语义（`insert_rows` / `delete_rows` / `move_rows` / `set_integer` /
+  `clear_cell` / `set_formula`），读取接口返回布局、公式引用与计算结果。
+  正式表读写接口、采购计划接口都拒绝草稿表 id（视作 `404`）。
+- **行身份对照**：正式表未删除的原行按永久 `row_id` 对照，即使正式表后来
+  移动了位置也仍是同一行。
+- **三方比较**：起点快照（建草稿时的内容，按草稿身份空间保存）、草稿当前
+  内容、正式表当前内容。一个单元格的“内容”按空白 / 整数 / 公式原意比较：
+  公式的项顺序、项类型、常量、引用列、实际选中的行身份（单元格引用与求和
+  区间）都参与比较。
+  - 草稿改回起点的内容，视为本次没改；
+  - 只有草稿改了（正式表仍等于起点）→ 采用草稿；
+  - 两边改成相同内容 → 无冲突；
+  - 两边改成不同内容 → 单元格冲突，发布时逐项选择保留哪边。
+- **行删除**：草稿有净修改的原行若已从正式表删除，报行冲突；草稿删除了
+  正式表仍存在的原行，同样报行冲突。两者都不能强制发布。
+- **插入位置**：草稿新增行必须落在其草稿起点里夹住它的两条原行之间。
+  按草稿中的相对顺序成组插入；若这两条原行在正式表已不再相邻、或首/尾
+  边界已变化、或起点为空表而正式表已非空，报插入冲突，不能强制发布。
+  同一起点空档若在草稿中被拆成多组，按其草稿顺序依次插入。
+- **发布**：在同一个 `BEGIN IMMEDIATE` 事务里写入正式表、逐行重算并根据
+  本次发布带出的公式重建引用；草稿新增行获得新的永久行身份，草稿公式中
+  对“本次一起发布的新行”的引用指向这些新身份。正式表原有公式的求和区间
+  是创建时捕获的行身份，不会因为插入新行而扩大。
+- **发布后**：正式表布局与重算结果在响应中同时返回（`layout` /
+  `recalculated`）；报价行身份不变，已有采购计划继续按原 `row_id` 使用。
+  已发布草稿只读，重复发布会因草稿状态返回冲突；草稿与发布快照重启后可查。
+
+### 一致性
+
+发布请求必须与刚审核过的两个修订一致：`base_revision`（正式表）与
+`draft_revision`（草稿）。任一变动、存在未解决的结构性冲突、或选择与本次
+冲突不匹配，都返回 `409` 且不改正式表。请求内每个冲突单元格都必须给出
+明确的 `official` / `draft` 选择；多给、漏给或指向非冲突单元格都返回 `409`。
+
 ## 本地运行
 
 需要 Python 3.11+。
@@ -97,6 +143,10 @@ python3 -m pytest -q
 循环检测与 `#CYCLE` 优先、破除循环、整批回滚、过期修订、移动重排、
 重启持久化、十万行稀疏性能与并发快照一致性；以及采购计划的建立/部分下单/
 幂等重试/刷新/换科目/取消、共享额度原子性、报价变更校验、并发与重启续跑。
+草稿相关测试（`tests/test_drafts.py`）覆盖草稿隔离与私有编辑、布局/公式/值
+查询、三方合并（含移动后按行身份对照、改回起点、同值合流）、逐单元格冲突
+解决与不匹配选择、行删除与插入空档冲突、空表插入、发布公式引用与原有公式
+不扩大、采购计划续用行身份、发布回滚与重启持久化。
 
 ## HTTP 接口
 
@@ -187,6 +237,7 @@ POST /sheets/{id}/cells/query
 | `cells` | 仅非空单元格；整数或公式结果（值 / `#REF` / `#CYCLE`） |
 | `formulas` / `formula_terms` | 公式及各项（整数 / 单元格 / 求和），引用存 `row_id` |
 | `formula_sum_ranges` | 求和项的紧凑行 ID 区间，精确表示捕获的成员集合 |
+| `sheets.kind` | `official`（共享报价）/ `draft`（草稿私有工作表） |
 
 ## 采购计划（预算预占与分批下单）
 
@@ -331,6 +382,114 @@ POST /purchase-plans/{plan_id}/cancel
 行被删除后，刷新会释放其余预占并把该行标记为 `orphaned`（保留身份与下单
 历史）；被删除后即使行号被新行占用也不会恢复。
 
+### 草稿 HTTP 接口
+
+#### 建立草稿
+
+```http
+POST /sheets/{sheet_id}/drafts
+{"base_revision": 7}
+```
+
+`base_revision` 必须是正式表当前修订（省略时取当前修订）。返回
+`id`、`sheet_id`、`draft_sheet_id`、`base_revision`、`draft_revision`、
+`official_revision`、`status`、`row_count`、`columns`。
+
+#### 编辑 / 查询草稿
+
+```http
+POST /drafts/{draft_id}/batch
+{"base_revision": 1, "edits": [ ...与 /sheets/{sheet_id}/batch 相同的编辑... ]}
+```
+
+- `GET /drafts/{draft_id}`：草稿元数据。
+- `GET /drafts?sheet_id=&status=`：列出草稿。
+- `GET /drafts/{draft_id}/layout`：布局，每行含 `row`（草稿行号）、
+  `draft_row_id`、`origin_row_id`（复制自哪条正式表行，插入行为 `null`）、
+  `inserted`。
+- `GET /drafts/{draft_id}/cells?column=&from_row=&to_row=`（或
+  `POST /drafts/{draft_id}/cells/query`）：与正式表读取接口相同的
+  `raw` / `value` / `error` 结构，公式引用给出当前草稿行号。
+
+#### 预览合并
+
+```http
+GET /drafts/{draft_id}/preview
+```
+
+```json
+{
+  "draft_id": 1,
+  "official_revision": 9,
+  "draft_revision": 3,
+  "can_publish": true,
+  "requires_resolution": [{"row_id": 4, "column": "price"}],
+  "changes": {
+    "cells": [
+      {"row_id": 2, "column": "price", "source": "draft",
+       "before": {"kind": "integer", "value": 10},
+       "after": {"kind": "integer", "value": 12}}
+    ],
+    "inserts": [
+      {"slot": 1, "gap": {"after_row_id": 1, "before_row_id": 2},
+       "rows": [{"draft_row_id": 9,
+                 "cells": [{"column": "price",
+                            "content": {"kind": "integer", "value": 5}}]}]}
+    ]
+  },
+  "conflicts": {
+    "cells": [{"row_id": 4, "column": "price",
+               "base": {"kind": "integer", "value": 1},
+               "official": {"kind": "integer", "value": 2},
+               "draft": {"kind": "integer", "value": 3}}],
+    "rows": [{"kind": "official_deleted_modified_row", "row_id": 3,
+              "columns": ["price"]}],
+    "insertions": [{"kind": "insertion", "draft_row_ids": [10],
+                    "gap": {"after_row_id": 1, "before_row_id": 2},
+                    "reason": "anchors_no_longer_adjacent"}]
+  }
+}
+```
+
+`changes.cells` 是将采用的单元格变更；`changes.inserts` 是将插入的成组
+空档与单元格；`conflicts.cells` 是需要审核者逐项选择的单元格；
+`conflicts.rows` / `conflicts.insertions` 是不能强制发布的结构性冲突。
+单元格内容统一用 `{"kind": "integer", "value": n}`、
+`{"kind": "formula", "terms": [...]}` 或 `null`（空白）表示。
+
+#### 发布
+
+```http
+POST /drafts/{draft_id}/publish
+{
+  "base_revision": 9,
+  "draft_revision": 3,
+  "resolutions": [
+    {"row_id": 4, "column": "price", "choice": "draft"},
+    {"row_id": 6, "column": "price", "choice": "official"}
+  ]
+}
+```
+
+成功返回：`official_revision`（发布后的新修订）、`applied.cells` /
+`applied.inserts` / `applied.resolutions`、`layout`（发布后正式表的完整
+布局）、`recalculated`（本次涉及单元格的重算值与错误）、`published_at`。
+
+| 场景 | 状态码 |
+| --- | --- |
+| 未知草稿 / 草稿表被当正式表访问 | `404` |
+| 正式表或草稿修订不是审核时的修订 | `409` |
+| 行删除 / 插入位置冲突（不可强制） | `409` |
+| 未解决的单元格冲突、或选择与冲突不匹配 | `409` |
+| 已发布草稿再次发布或编辑 | `409` |
+| 草稿批处理坐标 / 输入非法，或合并后公式溢出 64 位 | `422` |
+
+冲突响应带结构化 `conflict` 字段（`rows` / `insertions` / `unresolved` /
+`cell`），便于审核界面定位具体单元格或空档。
+
+`GET /drafts/{draft_id}/published` 返回发布快照（布局、已应用变更、重算
+结果），重启后仍可查询。
+
 ### 错误码
 
 | 场景 | 状态码 |
@@ -351,3 +510,10 @@ POST /purchase-plans/{plan_id}/cancel
 | `purchase_plans` / `purchase_plan_lines` | 计划与行预占（行按 `row_id` 标识，`orphaned` 标记历史行） |
 | `purchase_orders` / `purchase_order_items` | 确认记录、幂等请求号与内容哈希、支出的科目归属 |
 | `purchase_audit` | 追加式事件日志 |
+| `quote_drafts` | 草稿元数据：来源表、草稿表、起点修订、状态、发布结果快照 |
+| `quote_draft_rows` | 草稿行身份 → 正式表原行身份的对照 |
+| `quote_draft_base_cells` | 起点单元格快照（语义内容，按草稿身份空间） |
+
+草稿的私有工作表复用 `sheets` / `sheet_rows` / `cells` / `formulas*`，
+通过 `sheets.kind='draft'` 与正式表区分；`quote_drafts.draft_sheet_id`
+指向它。
